@@ -7,6 +7,15 @@ import os, subprocess, sys, shutil
 H = os.path.dirname(os.path.abspath(__file__)); REPO = os.environ.get("REPO", os.path.normpath(os.path.join(H, "..", ".."))); R = REPO + "/src/core"
 UI, PR, ID = "race.cpp", "race_protocol.cpp", "identity.cpp"
 muts = [
+ # ---- race.cpp: Room voice playback sessions (local, no wire change) ----
+ (UI, "Room playback: leaving the Room (Back) leaves its session open",
+  "void leaveRaceMode() {\n  g_isRoomScreenActive = false;\n  endRoomPlayback(\"room-leave\");\n", "void leaveRaceMode() {\n  g_isRoomScreenActive = false;\n"),
+ (UI, "Room playback: a room switch keeps the old room's session",
+  "  if (g_roomPlayback != 0 && strcmp(g_roomPlaybackKey, key) != 0) endRoomPlayback(\"room-switch\");\n", ""),
+ (UI, "Room playback: the session is drained instead of cancelled",
+  "  RadioAudio::endPlayback(g_roomPlayback, RadioAudio::PlaybackEnd::kCancel, reason);", "  RadioAudio::endPlayback(g_roomPlayback, RadioAudio::PlaybackEnd::kDrain, reason);"),
+ (UI, "Room playback: the token is kept after its end (frames of the next visit join the ended session)",
+  "  RadioAudio::endPlayback(g_roomPlayback, RadioAudio::PlaybackEnd::kCancel, reason);\n  g_roomPlayback = 0;", "  RadioAudio::endPlayback(g_roomPlayback, RadioAudio::PlaybackEnd::kCancel, reason);"),
  # ---- race.cpp: Race publishes on the MQTT worker (hardware: the 60 s heartbeat's 1506 ms PUBACK timeout on the main loop) ----
  (UI, "Race publishes back on the main loop (synchronous PUBACK wait)", "  return MqttManager::publishBinaryAsync(group, suffix, wire, static_cast<uint16_t>(PacketCodec::kHeaderSize + len),\n                                         retained, 1, nullptr) != 0;", "  return MqttManager::publishBinary(group, suffix, wire, static_cast<uint16_t>(PacketCodec::kHeaderSize + len),\n                                    retained, 1);"),
  (UI, "Race state published without retain", "                                         retained, 1, nullptr) != 0;", "                                         false, 1, nullptr) != 0;"),

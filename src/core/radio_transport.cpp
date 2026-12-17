@@ -18,7 +18,7 @@
 
 namespace RadioTransport {
 
-void releaseAndResetPrivateCall();  // defined with the public API, below
+void releaseAndResetPrivateCall(const char* reason);  // defined with the public API, below
 
 namespace {
 
@@ -326,8 +326,9 @@ ReceiverBusy g_receiverBusy;
 // session RELEASE/TTL-expiry on the callee side — can compile here without
 // moving the Busy protocol code down past the rest of the private-call
 // state. Implementations sit right after `PrivateCall g_call;` is declared.
-void resetPrivateCall();
-void releaseCalleeCallIfMatches(const char* claimerDeviceId, const char* sessionId);
+void resetPrivateCall(RadioAudio::PlaybackEnd how, const char* reason);
+void releaseCalleeCallIfMatches(const char* claimerDeviceId, const char* sessionId, RadioAudio::PlaybackEnd how,
+                                const char* reason);
 
 const char* outcomeName(MqttManager::ControlOutcome o) {
   return o == MqttManager::ControlOutcome::PUBLISHED ? "published"
@@ -424,7 +425,7 @@ void handleRadioBusyPacket(const char* group_code, const char* topic, const uint
       // same way an explicit RELEASE or that TTL sweep already would, so
       // the fresh call is not silently blocked.
       if (sameClaimant && strcmp(g_receiverBusy.sessionId, sessionId) != 0) {
-        releaseCalleeCallIfMatches(claimer, g_receiverBusy.sessionId);
+        releaseCalleeCallIfMatches(claimer, g_receiverBusy.sessionId, RadioAudio::PlaybackEnd::kCancel, "superseded");
       }
       bool firstForSession = !sameClaimant || strcmp(g_receiverBusy.sessionId, sessionId) != 0;
       g_receiverBusy.busy = true;
@@ -450,7 +451,8 @@ void handleRadioBusyPacket(const char* group_code, const char* topic, const uint
         strcmp(g_receiverBusy.sessionId, sessionId) == 0) {
       g_receiverBusy.busy = false;
     }
-    releaseCalleeCallIfMatches(claimer, sessionId);
+    // The caller's RELEASE is the session's normal end: its final audio plays out.
+    releaseCalleeCallIfMatches(claimer, sessionId, RadioAudio::PlaybackEnd::kDrain, "release");
   }
 }
 
@@ -692,10 +694,11 @@ void onClaimPublishDone(uint32_t ticket, bool ok) {
 // above the Busy protocol code — tears down our own (callee-side) call
 // state when a matching-session RELEASE or TTL expiry arrives, so it never
 // lingers stale and blocks this peer's next call.
-void releaseCalleeCallIfMatches(const char* claimerDeviceId, const char* sessionId) {
+void releaseCalleeCallIfMatches(const char* claimerDeviceId, const char* sessionId, RadioAudio::PlaybackEnd how,
+                                const char* reason) {
   if (!g_call.isCaller && g_call.state != PrivateState::IDLE &&
       strcmp(g_call.peer_device_id, claimerDeviceId) == 0 && strcmp(g_call.session_id, sessionId) == 0) {
-    resetPrivateCall();
+    resetPrivateCall(how, reason);
   }
 }
 
@@ -818,7 +821,26 @@ void flushPreBuffer() {
   freePreBuffer();
 }
 
-void resetPrivateCall() {
+// Local playback session of the private call being received (0: none yet).
+// Opened at the call's first played frame, ended by resetPrivateCall() --
+// the one teardown every end of a private session goes through.
+uint32_t g_privatePlayback = 0;
+
+void playPrivateFrame(const int16_t* samples, size_t sampleCount) {
+  if (g_privatePlayback == 0) {
+    g_privatePlayback = RadioAudio::beginPlayback(RadioAudio::PlaybackSource::kPrivate, g_call.session_id);
+  }
+  RadioAudio::playFrame(g_privatePlayback, samples, sampleCount);
+}
+
+void endPrivatePlayback(RadioAudio::PlaybackEnd how, const char* reason) {
+  if (g_privatePlayback == 0) return;
+  RadioAudio::endPlayback(g_privatePlayback, how, reason);
+  g_privatePlayback = 0;
+}
+
+void resetPrivateCall(RadioAudio::PlaybackEnd how, const char* reason) {
+  endPrivatePlayback(how, reason);
   // Only a caller-side call owns the microphone and the live-voice flag
   // (startPrivateCall() sets it, beginNegotiation() starts capture on the
   // GRANT; a callee never does either). Cross-mode ownership fix: a callee
@@ -1040,7 +1062,7 @@ void jitterPlayTick() {
   }
   if (found != nullptr) {
     if (backgroundPlaybackAllowed()) {
-      RadioAudio::playFrame(found->samples, RadioAudio::kFrameSamples);
+      playPrivateFrame(found->samples, RadioAudio::kFrameSamples);
       Sleep::notifyActivity();
     }
     found->used = false;
@@ -1114,6 +1136,17 @@ void onBroadcastMicFrame(const int16_t* samples, size_t count) {
 
 char g_currentBroadcastSpeaker[kDeviceIdLen] = {0};
 uint32_t g_lastBroadcastFrameMs = 0;
+// Local playback session of the broadcast speaker being heard (0: none).
+// The protocol has no end message for a broadcast: a speaker switch (and
+// maintenance / leaving the Radio context) ends it; otherwise the engine's
+// short hangover simply ends the stream locally ("idle").
+uint32_t g_broadcastPlayback = 0;
+
+void endBroadcastPlayback(const char* reason) {
+  if (g_broadcastPlayback == 0) return;
+  RadioAudio::endPlayback(g_broadcastPlayback, RadioAudio::PlaybackEnd::kCancel, reason);
+  g_broadcastPlayback = 0;
+}
 
 void handlePrivateAudioScope(const char* group_code, const char* sender, const char* roomKey, uint16_t sequence,
                              const int16_t* samples, size_t sampleCount) {
@@ -1124,7 +1157,7 @@ void handlePrivateAudioScope(const char* group_code, const char* sender, const c
   if (strcmp(sender, g_call.peer_device_id) != 0) return;
   if (g_call.state == PrivateState::NEGOTIATING) g_call.state = PrivateState::MQTT_FALLBACK;
   if (!backgroundPlaybackAllowed()) return;
-  RadioAudio::playFrame(samples, sampleCount);
+  playPrivateFrame(samples, sampleCount);
   Sleep::notifyActivity();
 }
 
@@ -1137,9 +1170,13 @@ void handleBroadcastAudioScope(const char* group_code, const char* sender, const
   bool sameSpeaker = strcmp(g_currentBroadcastSpeaker, sender) == 0;
   bool speakerStale = (millis() - g_lastBroadcastFrameMs) > kBroadcastSpeakerStaleMs;
   if (g_currentBroadcastSpeaker[0] != '\0' && !sameSpeaker && !speakerStale) return;  // another speaker owns it
+  if (!sameSpeaker) endBroadcastPlayback("speaker-switch");  // the previous speaker's leftovers never play
   strncpy(g_currentBroadcastSpeaker, sender, sizeof(g_currentBroadcastSpeaker) - 1);
   g_lastBroadcastFrameMs = millis();
-  RadioAudio::playFrame(samples, sampleCount);
+  if (g_broadcastPlayback == 0) {
+    g_broadcastPlayback = RadioAudio::beginPlayback(RadioAudio::PlaybackSource::kBroadcast, sender);
+  }
+  RadioAudio::playFrame(g_broadcastPlayback, samples, sampleCount);
   Sleep::notifyActivity();
 }
 
@@ -1155,7 +1192,8 @@ void serviceTick() {
   if (g_receiverBusy.busy && (now - g_receiverBusy.lastRefreshMs) > kBusyTtlMs) {
     // Crash fallback: same stale-session risk as the explicit RELEASE
     // path, so it goes through the same session-matched teardown helper.
-    releaseCalleeCallIfMatches(g_receiverBusy.claimerDeviceId, g_receiverBusy.sessionId);
+    releaseCalleeCallIfMatches(g_receiverBusy.claimerDeviceId, g_receiverBusy.sessionId,
+                               RadioAudio::PlaybackEnd::kCancel, "busy-ttl");
     g_receiverBusy.busy = false;
   }
 
@@ -1187,7 +1225,7 @@ void serviceTick() {
       strncpy(g_failedSessionId, g_call.session_id, sizeof(g_failedSessionId) - 1);
       g_failedSessionId[sizeof(g_failedSessionId) - 1] = '\0';
       g_failedAtMs = now;
-      releaseAndResetPrivateCall();
+      releaseAndResetPrivateCall("claim-timeout");
       g_lastFailure = f;
     } else if (now - g_call.claimLastSentMs >= kClaimRetryIntervalMs) {
       sendClaim();
@@ -1232,7 +1270,16 @@ Registrar g_registrar;
 
 }  // namespace
 
-void setUiContext(UiContext ctx) { g_uiContext = ctx; }
+void setUiContext(UiContext ctx) {
+  bool allowedBefore = backgroundPlaybackAllowed();
+  g_uiContext = ctx;
+  // Mute-On outside Radio: leaving the Radio/Room context stops background
+  // playback, so whatever of it is still queued must not play either.
+  if (allowedBefore && !backgroundPlaybackAllowed()) {
+    endPrivatePlayback(RadioAudio::PlaybackEnd::kCancel, "ui-leave");
+    endBroadcastPlayback("ui-leave");
+  }
+}
 
 StartCallResult startPrivateCall(const char* group_code, const char* recipient_device_id) {
   if (g_maintenanceMode) return StartCallResult::UNAVAILABLE;  // Phase 5 OTA: no new Radio session may begin
@@ -1275,7 +1322,7 @@ StartCallResult startPrivateCall(const char* group_code, const char* recipient_d
 // Maintenance Mode can force-stop a call from either side (see
 // setMaintenanceModeActive below) without duplicating the RELEASE-build
 // logic.
-void releaseAndResetPrivateCall() {
+void releaseAndResetPrivateCall(const char* reason) {
   if (g_call.isCaller && g_call.state != PrivateState::IDLE) {
     // Gate 1: a CLAIM still queued is published after this point; the
     // RELEASE below joins the same chain behind it (same connection, same
@@ -1310,7 +1357,7 @@ void releaseAndResetPrivateCall() {
                     queuedClaim != 0 ? 1 : 0, owed);
     }
   }
-  resetPrivateCall();
+  resetPrivateCall(RadioAudio::PlaybackEnd::kCancel, reason);  // a local teardown: nothing more of it plays
 }
 
 void stopPrivateCall() {
@@ -1320,7 +1367,7 @@ void stopPrivateCall() {
   // matching release must not tear down an incoming call we're receiving.
   if (!g_call.isCaller) return;
   if (g_call.state == PrivateState::IDLE && !g_call.denied) return;
-  releaseAndResetPrivateCall();
+  releaseAndResetPrivateCall("local-stop");
 }
 
 PrivateState getPrivateState() { return g_call.state; }
@@ -1358,7 +1405,8 @@ void setMaintenanceModeActive(bool active) {
     // our own g_call via resetPrivateCall() -- which itself frees the
     // Radio pre-buffer, clears the jitter buffer, and stops capture --
     // regardless of whether we were the caller or the callee.
-    releaseAndResetPrivateCall();
+    releaseAndResetPrivateCall("maintenance");
+    endBroadcastPlayback("maintenance");
     stopBroadcastCall();
     // No microphone runs in Maintenance Mode, whichever mode opened it (a
     // Race Room PTT too): resetPrivateCall() no longer stops capture it does

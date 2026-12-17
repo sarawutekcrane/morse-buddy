@@ -22,6 +22,9 @@ extern RadioTransport::AudioScopeHandlerFn g_roomAudioHandler;
 struct RoomAudioPub { std::string group, topic; int scope; std::string key; uint16_t seq; size_t samples; };
 extern std::vector<RoomAudioPub> g_roomAudioPubs;
 extern bool g_roomAudioAccept;
+extern int g_roomPlaybackBegins, g_roomPlaybackCancels, g_roomPlaybackDrains;
+extern std::string g_roomPlaybackLastReason;
+extern uint32_t g_roomLastPlayToken, g_roomLastEndedToken;
 extern bool g_roomRadioAudioActive;
 
 static int g_fail = 0, g_pass = 0;
@@ -1190,6 +1193,7 @@ static void roomVoice() {
   g_test = "RV2 Room voice received: played only on the Room screen and only for this room's key (another room's or no room: silent)";
   int16_t pcm[RadioAudio::kFrameSamples] = {0};
   int before = g_roomFramesPlayed;
+  int begins0 = g_roomPlaybackBegins, cancels0 = g_roomPlaybackCancels, drains0 = g_roomPlaybackDrains;
   bool registered = g_roomAudioHandler != nullptr;
   if (registered) g_roomAudioHandler("GROUP1", kPeerIds[0], key, 1, pcm, RadioAudio::kFrameSamples);
   int played = g_roomFramesPlayed - before;
@@ -1201,6 +1205,29 @@ static void roomVoice() {
   CHECK(registered && played == 1 && otherRoom == 0 && g_roomFramesPlayed == beforeOff && top() != screenRaceRoom,
         "handler registered %d; this room played %d (want 1); other room %d (want 0); off-screen %d (want 0); left the Room %d",
         registered, played, otherRoom, g_roomFramesPlayed - beforeOff, top() != screenRaceRoom);
+
+  g_test = "RV2b Room playback session: opened at this room's first frame (race-room source), cancelled ('room-leave') when the Room screen is left; frames after leaving open nothing";
+  bool roomSession = g_roomPlaybackBegins - begins0 == 1 && (g_roomLastPlayToken & 3) == 3;
+  bool leaveCancels = g_roomPlaybackCancels - cancels0 == 1 && g_roomPlaybackLastReason == "room-leave" &&
+                      g_roomLastEndedToken == g_roomLastPlayToken && g_roomPlaybackDrains == drains0;
+  CHECK(roomSession && leaveCancels, "one race-room session %d (begins %d); leave cancels it %d (cancels %d, reason %s)",
+        roomSession, g_roomPlaybackBegins - begins0, leaveCancels, g_roomPlaybackCancels - cancels0,
+        g_roomPlaybackLastReason.c_str());
+
+  g_test = "RV2c a frame for the shown room while the open playback session belongs to the previously shown room: that session is cancelled ('room-switch') and a new one opened for this room";
+  ownerLobby(1);
+  char key2[kIdLen];
+  bool haveKey2 = roomVoiceKey(key2, sizeof(key2)) && top() == screenRaceRoom;
+  if (registered && haveKey2) g_roomAudioHandler("GROUP1", kPeerIds[0], key2, 1, pcm, RadioAudio::kFrameSamples);
+  uint32_t firstTok = g_roomLastPlayToken;
+  strcpy(g_roomPlaybackKey, "PREVIOUSROOM0000");  // the session was opened while another room was shown
+  int c0 = g_roomPlaybackCancels, b0 = g_roomPlaybackBegins;
+  if (registered && haveKey2) g_roomAudioHandler("GROUP1", kPeerIds[0], key2, 2, pcm, RadioAudio::kFrameSamples);
+  bool switched = g_roomPlaybackCancels - c0 == 1 && g_roomPlaybackLastReason == "room-switch" &&
+                  g_roomLastEndedToken == firstTok && g_roomPlaybackBegins - b0 == 1 && g_roomLastPlayToken > firstTok;
+  CHECK(haveKey2 && switched, "on the Room %d; switch cancels the old session and opens a new one %d (reason %s)", haveKey2,
+        switched, g_roomPlaybackLastReason.c_str());
+  backP(); tick(2);
 
   g_test = "RV3 PTT sleep safety: Room PTT marks the voice session live (setRadioAudioActive(true), which holds deep sleep off) only while transmitting; the release, Back out of the Room and a room that stops being shown all end it";
   ownerLobby(1);

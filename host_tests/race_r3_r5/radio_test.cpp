@@ -78,7 +78,8 @@ static void resetSleep(uint8_t minutes) {
   Sleep::setSuspended(false);
   Sleep::init(minutes);
 }
-namespace Settings { bool getMuteRadioOutsideRadio() { return false; } }
+static bool g_muteOutsideRadio = false;
+namespace Settings { bool getMuteRadioOutsideRadio() { return g_muteOutsideRadio; } }
 static PendingRadioIntent g_intent;
 const PendingRadioIntent& getPendingRadioIntent() { return g_intent; }
 void clearPendingRadioIntent() { g_intent.valid = false; }
@@ -90,10 +91,23 @@ uint16_t unreadCount(uint8_t) { return 0; }
 // RadioAudio: capture delivers frames only when the test calls micFrame().
 static RadioAudio::CaptureFrameFn g_capture = nullptr;
 static int g_framesPlayed = 0;
+// Playback sessions the transport opens/ends, recorded in order ('B' begin,
+// 'E' end; tokens built like sound_i2s.cpp's: sequence << 2 | source).
+struct PlaybackEvent { char kind; int src; uint32_t token; bool cancel; std::string reason; };
+static std::vector<PlaybackEvent> g_playback;
+static uint32_t g_nextPlaybackSeq = 1, g_lastPlayToken = 0;
 namespace RadioAudio {
 void startCapture(CaptureFrameFn fn) { g_capture = fn; }
 void stopCapture() { g_capture = nullptr; }
-void playFrame(const int16_t*, size_t) { g_framesPlayed++; }
+uint32_t beginPlayback(PlaybackSource s, const char*) {
+  uint32_t t = (g_nextPlaybackSeq++ << 2) | static_cast<uint32_t>(s);
+  g_playback.push_back({'B', static_cast<int>(s), t, false, ""});
+  return t;
+}
+void endPlayback(uint32_t t, PlaybackEnd how, const char* reason) {
+  g_playback.push_back({'E', static_cast<int>(t & 3), t, how == PlaybackEnd::kCancel, reason});
+}
+void playFrame(uint32_t t, const int16_t*, size_t) { g_framesPlayed++; g_lastPlayToken = t; }
 }  // namespace RadioAudio
 
 // MqttManager::publishBinaryNoWait() (radio audio): every attempt recorded;
@@ -335,7 +349,7 @@ static void openTalk(const char* contact) {
   g_capture = nullptr;
   RadioTransport::stopPrivateCall();
   RadioTransport::stopBroadcastCall();
-  RadioTransport::resetPrivateCall();
+  RadioTransport::resetPrivateCall(RadioAudio::PlaybackEnd::kCancel, "test-reset");
   RadioTransport::g_receiverBusy = RadioTransport::ReceiverBusy{};
   RadioTransport::g_lastFailure = RadioTransport::PrivateFailure::NONE;
   RadioTransport::g_failedSessionId[0] = '\0';
@@ -1055,7 +1069,7 @@ int main() {
   CHECK(bPlayed == 1 && pPlayed == 1 && pOther == 0 && rxCount == 1 && g_framesPlayed == playedBefore,
         "broadcast played %d; private from peer %d, from another %d; race frame to the room handler only %d (players +%d)", bPlayed,
         pPlayed, pOther, rxCount, g_framesPlayed - playedBefore);
-  RadioTransport::resetPrivateCall();
+  RadioTransport::resetPrivateCall(RadioAudio::PlaybackEnd::kCancel, "test-reset");
 
 
   // ===========================================================================
@@ -1392,6 +1406,126 @@ int main() {
   RadioTransport::setMaintenanceModeActive(false);
   Sleep::setSuspended(false);
   CHECK(micOff && otaAwake4 && !g_audioActive, "mic off in maintenance %d; awake %d; inactive after %d", micOff, otaAwake4, !g_audioActive);
+
+  // ===========================================================================
+  // Radio receive session lifecycle -> local playback sessions (the ACTUAL
+  // transport): which authoritative event ends a session, and how.
+  // ===========================================================================
+  auto audioFrame = [](RadioTransport::AudioScope scope, const char* sender) {
+    std::vector<uint8_t> p(1 + 16 + 24 + 2 + 2 + 640, 0);
+    p[0] = scope;
+    strncpy(reinterpret_cast<char*>(&p[1]), sender, 15);
+    p[1 + 16 + 24 + 2] = 640 & 0xFF;
+    p[1 + 16 + 24 + 3] = 640 >> 8;
+    return p;
+  };
+  auto ends = [](size_t from, int src, bool cancel, const char* reason) {
+    int n = 0;
+    for (size_t i = from; i < g_playback.size(); i++) {
+      const PlaybackEvent& e = g_playback[i];
+      if (e.kind == 'E' && e.src == src && e.cancel == cancel && e.reason == reason) n++;
+    }
+    return n;
+  };
+  auto count = [](size_t from, char kind) {
+    int n = 0;
+    for (size_t i = from; i < g_playback.size(); i++) n += g_playback[i].kind == kind;
+    return n;
+  };
+  const int kPriv = static_cast<int>(RadioAudio::PlaybackSource::kPrivate);
+  const int kBcast = static_cast<int>(RadioAudio::PlaybackSource::kBroadcast);
+
+  for (int how = 0; how < 2; how++) {
+    g_test = how == 0 ? "RL1 an incoming private call's frames share one playback session, opened at its first frame; the caller's RELEASE ends it with kDrain (queued final audio plays out)"
+                      : "RL2 the busy-TTL teardown of an incoming private call ends its playback session with kCancel (nothing of it plays afterwards)";
+    openTalk(kPeer);
+    size_t m = g_playback.size();
+    const char* sid = how == 0 ? "S-RL-REL" : "S-RL-TTL";
+    incomingPrivateSession(sid);
+    deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_PRIVATE, kPeer));
+    uint32_t t1 = g_lastPlayToken;
+    deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_PRIVATE, kPeer));
+    bool oneSession = count(m, 'B') == 1 && g_lastPlayToken == t1 && (t1 & 3) == static_cast<uint32_t>(kPriv);
+    if (how == 0) { deliver(PacketCodec::PK_RADIO_BUSY, idPayload(1, kPeer, sid)); tick(); }
+    else idleFor(6000);
+    bool ended = how == 0 ? ends(m, kPriv, false, "release") == 1 : ends(m, kPriv, true, "busy-ttl") == 1;
+    int played = g_framesPlayed;
+    deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_PRIVATE, kPeer));  // late: the call is gone
+    CHECK(oneSession && ended && count(m, 'E') == 1 && g_framesPlayed == played,
+          "one session %d; ended as expected %d (ends %d); a late frame after the end is not handed on %d", oneSession, ended,
+          count(m, 'E'), g_framesPlayed == played);
+  }
+
+  g_test = "RL3 the same caller re-claims with a new session id (the old session was abandoned): the old playback session is cancelled ('superseded'); the new call's frames get a new, larger session";
+  openTalk(kPeer);
+  size_t m3 = g_playback.size();
+  incomingPrivateSession("S-RL-OLD");
+  deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_PRIVATE, kPeer));
+  uint32_t oldTok = g_lastPlayToken;
+  incomingPrivateSession("S-RL-NEW");
+  deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_PRIVATE, kPeer));
+  uint32_t newTok = g_lastPlayToken;
+  CHECK(ends(m3, kPriv, true, "superseded") == 1 && newTok > oldTok && count(m3, 'B') == 2,
+        "superseded %d; new token %u > old %u; begins %d", ends(m3, kPriv, true, "superseded"), newTok, oldTok, count(m3, 'B'));
+  RadioTransport::resetPrivateCall(RadioAudio::PlaybackEnd::kCancel, "test-reset");
+
+  g_test = "RL4 Everyone broadcast: one playback session per speaker; another speaker is ignored while the first is live; after it goes stale (500 ms) the switch cancels the old speaker's session ('speaker-switch') and opens a new one";
+  openTalk(MessageStore::kEveryone);
+  idleFor(600);  // any earlier speaker is stale
+  size_t m4 = g_playback.size();
+  deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_BROADCAST, kOther));
+  uint32_t a = g_lastPlayToken;
+  deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_BROADCAST, kOther));
+  int playedA = g_framesPlayed;
+  deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_BROADCAST, kPeer));  // another speaker, too soon
+  bool ignored = g_framesPlayed == playedA && count(m4, 'B') == 1;
+  idleFor(600);
+  deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_BROADCAST, kPeer));
+  uint32_t b = g_lastPlayToken;
+  CHECK((a & 3) == static_cast<uint32_t>(kBcast) && ignored && ends(m4, kBcast, true, "speaker-switch") == 1 && b > a &&
+            count(m4, 'B') == 2,
+        "broadcast token %d; second speaker ignored while live %d; switch cancels %d; new session %d",
+        (a & 3) == static_cast<uint32_t>(kBcast), ignored, ends(m4, kBcast, true, "speaker-switch"), b > a);
+
+  g_test = "RL5 OTA maintenance cancels both the private call's and the broadcast's playback sessions ('maintenance')";
+  openTalk(kPeer);
+  idleFor(600);
+  size_t m5 = g_playback.size();
+  incomingPrivateSession("S-RL-OTA");
+  deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_PRIVATE, kPeer));
+  deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_BROADCAST, kOther));
+  RadioTransport::setMaintenanceModeActive(true);
+  bool both = ends(m5, kPriv, true, "maintenance") == 1 && ends(m5, kBcast, true, "maintenance") == 1;
+  RadioTransport::setMaintenanceModeActive(false);
+  CHECK(both, "private cancelled %d, broadcast cancelled %d", ends(m5, kPriv, true, "maintenance"),
+        ends(m5, kBcast, true, "maintenance"));
+
+  g_test = "RL6 Mute-On outside Radio: leaving the Radio context cancels the background sessions ('ui-leave'); with Mute off, leaving ends nothing (background playback continues by design)";
+  for (int mute = 1; mute >= 0; mute--) {
+    openTalk(MessageStore::kEveryone);
+    idleFor(600);
+    g_muteOutsideRadio = mute == 1;
+    RadioTransport::setUiContext(RadioTransport::UiContext::RADIO_TALK);
+    size_t m6 = g_playback.size();
+    deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_BROADCAST, kOther));
+    RadioTransport::setUiContext(RadioTransport::UiContext::NONE);
+    int cancelled = ends(m6, kBcast, true, "ui-leave");
+    CHECK(count(m6, 'B') == 1 && cancelled == mute, "mute %d: ui-leave cancels %d", mute, cancelled);
+    g_muteOutsideRadio = false;
+  }
+
+  g_test = "RL7 a tone stop and the local PTT bracket (stopCurrentToneSound / setRadioAudioActive) never end a receive session";
+  openTalk(kPeer);
+  idleFor(600);
+  size_t m7 = g_playback.size();
+  incomingPrivateSession("S-RL-PTT");
+  deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_PRIVATE, kPeer));
+  stopCurrentToneSound();
+  setRadioAudioActive(true);
+  setRadioAudioActive(false);
+  deliver(PacketCodec::PK_RADIO_AUDIO, audioFrame(RadioTransport::AUDIO_PRIVATE, kPeer));
+  CHECK(count(m7, 'E') == 0 && count(m7, 'B') == 1, "ends %d, begins %d", count(m7, 'E'), count(m7, 'B'));
+  RadioTransport::resetPrivateCall(RadioAudio::PlaybackEnd::kCancel, "test-reset");
 
   printf("%d checks passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

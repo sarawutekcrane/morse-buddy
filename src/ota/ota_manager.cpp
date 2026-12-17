@@ -23,6 +23,7 @@
 #include "core/radio_transport.h"
 #include "core/sleep.h"
 #include "core/sound_facade.h"
+#include "core/sound_i2s.h"
 #include "core/storage_init.h"
 #include "core/wifi_manager.h"
 #include "ota/firmware_version.h"
@@ -228,6 +229,7 @@ void runPostOtaValidation() {
 // shaped entry point.
 // =============================================================================
 bool g_maintenanceActive = false;
+bool g_maintenanceAudioReleased = false;  // the audio engine was handed back for the install's TLS
 
 void enterMaintenanceMode() {
   if (g_maintenanceActive) return;
@@ -235,12 +237,19 @@ void enterMaintenanceMode() {
   Sleep::setSuspended(true);
   RadioTransport::setMaintenanceModeActive(true);
   stopCurrentToneSound();
+  // Before the free-heap guard (beginInstallFlow), so the guard and the TLS
+  // download both see the ~11 KB the audio engine otherwise holds.
+  g_maintenanceAudioReleased = SoundI2s::release(SoundI2s::ReleaseOwner::kInstall, "ota-install");
   MqttManager::setMaintenanceModeActive(true);  // best-effort OFFLINE publish, then disconnect
 }
 
 void leaveMaintenanceMode() {
   if (!g_maintenanceActive) return;
   g_maintenanceActive = false;
+  if (g_maintenanceAudioReleased) {
+    g_maintenanceAudioReleased = false;
+    SoundI2s::resume(SoundI2s::ReleaseOwner::kInstall, "ota-install-end");
+  }
   MqttManager::setMaintenanceModeActive(false);
   RadioTransport::setMaintenanceModeActive(false);
   Sleep::setSuspended(false);
@@ -432,7 +441,17 @@ void runCheckForUpdateBlocking() {
     return;
   }
 
+  // The TLS fetch is the heap's low point: the audio engine is handed back
+  // for it, and the fetch never starts while the engine still holds its
+  // memory (heap S4). Nothing after it uses TLS, so it resumes right after.
+  if (!SoundI2s::release(SoundI2s::ReleaseOwner::kManualCheck, "ota-manual-check")) {
+    Serial.println("[ota] manual check not started: audio engine not released (heap S4)");
+    snprintf(g_errorMsg, sizeof(g_errorMsg), "Audio busy - try again");
+    g_uiState = UiState::SERVER_ERROR;  // Retry / Back, as for any check error
+    return;
+  }
   OtaHttps::Result r = OtaHttps::fetchManifest(&g_lastManifest);
+  SoundI2s::resume(SoundI2s::ReleaseOwner::kManualCheck, "ota-manual-check-end");
   if (r != OtaHttps::Result::OK) {
     snprintf(g_errorMsg, sizeof(g_errorMsg), "%s", OtaHttps::resultToString(r));
     g_uiState = UiState::SERVER_ERROR;
@@ -564,6 +583,15 @@ void beginInstallFlow() {
   // ("Use a provisional minimum free-heap guard... after unnecessary
   // services have been quiesced").
   enterMaintenanceMode();
+
+  // The download's TLS session never starts while the audio engine still
+  // holds its memory (heap S4): back out exactly as for a low heap.
+  if (!g_maintenanceAudioReleased) {
+    Serial.println("[ota] install not started: audio engine not released (heap S4)");
+    leaveMaintenanceMode();
+    g_uiState = UiState::LOW_HEAP;
+    return;
+  }
 
   uint32_t freeHeap = ESP.getFreeHeap();
   Serial.printf("[ota] free heap after quiescing = %u bytes (guard = %u)\n", static_cast<unsigned>(freeHeap),
@@ -707,16 +735,59 @@ void backgroundCheckTask(void*) {
   vTaskDelete(nullptr);
 }
 
+// The background check never runs its TLS fetch while the audio engine holds
+// its memory (heap S4). It waits while Radio voice is being heard or the
+// engine cannot be released, retrying every few seconds, and is skipped for
+// this boot after kBackgroundAudioWaitMs -- it is informational only (a
+// manual check gives the same answer). The engine is resumed on this loop once
+// the task has finished (its flag is cleared after the TLS objects are gone).
+constexpr uint32_t kBackgroundAudioWaitMs = 60000;
+constexpr uint32_t kBackgroundRetryMs = 5000;
+bool g_backgroundEligible = false;  // Wi-Fi and NTP seen: the wait below starts
+uint32_t g_backgroundEligibleSinceMs = 0;
+uint32_t g_backgroundNextTryMs = 0;
+bool g_backgroundAudioReleased = false;
+
 void serviceTick() {
-  if (g_backgroundCheckDone) return;
+  if (g_backgroundCheckDone) {
+    if (g_backgroundAudioReleased && !g_backgroundCheckRunning.load()) {
+      g_backgroundAudioReleased = false;
+      SoundI2s::resume(SoundI2s::ReleaseOwner::kBackgroundCheck, "ota-bg-check-end");
+    }
+    return;
+  }
   if (!WifiManager::isConnected() || !WifiManager::isNtpSynced()) return;
+  uint32_t now = millis();
+  if (!g_backgroundEligible) {
+    g_backgroundEligible = true;
+    g_backgroundEligibleSinceMs = now;
+  }
+  if (g_backgroundNextTryMs != 0 && static_cast<int32_t>(now - g_backgroundNextTryMs) < 0) return;
+  const char* why = nullptr;
+  if (SoundI2s::voiceRecentlyActive(2000)) {
+    why = "radio voice active";
+  } else if (!SoundI2s::release(SoundI2s::ReleaseOwner::kBackgroundCheck, "ota-bg-check")) {
+    why = "audio engine not released";
+  }
+  if (why != nullptr) {
+    if (now - g_backgroundEligibleSinceMs >= kBackgroundAudioWaitMs) {
+      g_backgroundCheckDone = true;
+      Serial.printf("[ota] background check skipped for this boot: %s for %lu s (TLS never runs with audio held)\n",
+                    why, static_cast<unsigned long>(kBackgroundAudioWaitMs / 1000));
+    } else {
+      g_backgroundNextTryMs = (now + kBackgroundRetryMs) | 1;
+      Serial.printf("[ota] background check deferred: %s\n", why);
+    }
+    return;
+  }
+  g_backgroundAudioReleased = true;
   g_backgroundCheckDone = true;
   g_backgroundCheckRunning.store(true);
   // Core 0 (with the network stack), below the Wi-Fi tasks: the TLS work
   // does not take CPU time from the Arduino loop on core 1.
   if (xTaskCreatePinnedToCore(backgroundCheckTask, "ota_bgcheck", kBackgroundCheckStackBytes, nullptr, 1, nullptr, 0) !=
       pdPASS) {
-    g_backgroundCheckRunning.store(false);
+    g_backgroundCheckRunning.store(false);  // the next tick resumes the engine
     Serial.println("[ota] background check skipped: could not start its task");
   }
 }
@@ -814,7 +885,9 @@ void screenFirmwareUpdate() {
         g_checkingDrawn = true;
         return;
       }
-      if (g_backgroundCheckRunning.load()) return;  // the boot-time background check finishes first
+      // The boot-time background check finishes first, and hands the audio
+      // engine back (next service tick) so this check can take it itself.
+      if (g_backgroundCheckRunning.load() || g_backgroundAudioReleased) return;
       g_checkingDrawn = false;
       runCheckForUpdateBlocking();
       return;

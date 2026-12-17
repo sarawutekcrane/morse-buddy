@@ -18,8 +18,21 @@ RadioTransport::AudioScopeHandlerFn g_roomAudioHandler = nullptr;  // race.cpp's
 struct RoomAudioPub { std::string group, topic; int scope; std::string key; uint16_t seq; size_t samples; };
 std::vector<RoomAudioPub> g_roomAudioPubs;
 bool g_roomAudioAccept = true;  // false: the transport skips the frame (congested socket / lent connection)
+// Room playback sessions race.cpp opens/ends.
+int g_roomPlaybackBegins = 0, g_roomPlaybackCancels = 0, g_roomPlaybackDrains = 0;
+std::string g_roomPlaybackLastReason;
+uint32_t g_roomNextPlaybackSeq = 1, g_roomLastPlayToken = 0, g_roomLastEndedToken = 0;
 namespace RadioAudio {
-void playFrame(const int16_t*, size_t) { g_roomFramesPlayed++; }
+uint32_t beginPlayback(PlaybackSource s, const char*) {
+  g_roomPlaybackBegins++;
+  return (g_roomNextPlaybackSeq++ << 2) | static_cast<uint32_t>(s);
+}
+void endPlayback(uint32_t t, PlaybackEnd how, const char* reason) {
+  (how == PlaybackEnd::kCancel ? g_roomPlaybackCancels : g_roomPlaybackDrains)++;
+  g_roomPlaybackLastReason = reason;
+  g_roomLastEndedToken = t;
+}
+void playFrame(uint32_t t, const int16_t*, size_t) { g_roomFramesPlayed++; g_roomLastPlayToken = t; }
 void startCapture(CaptureFrameFn fn) { g_roomCapture = fn; }
 void stopCapture() { g_roomCapture = nullptr; }
 }
