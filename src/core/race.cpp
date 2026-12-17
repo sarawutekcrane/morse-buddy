@@ -323,8 +323,18 @@ void logRaceHeap(const char* event) {
 }
 
 // =============================================================================
-// Engine platform: MQTT (PacketCodec header + publishBinary, QoS 1), the
+// Engine platform: MQTT (PacketCodec header + publishBinaryAsync, QoS 1), the
 // mb_race NVS namespace, esp_random(), Identity's persistent counter.
+//
+// Publishes go out on the MQTT connection worker (hardware, both devices on
+// b573ec7: the coordinator's 60 s retained heartbeat -- 130 bytes, a
+// two-member room -- timed out its PUBACK after 1506 ms on the main loop,
+// and MQTT 2.5.2 closes the connection on any publish error). The worker
+// waits up to 5 s without blocking the loop, and the room's publishes keep
+// their order (a commit's state, then its reply) on one chained loan. The
+// engine never acts on a publish result -- its own retries cover a lost one
+// (the echo backoff for its state, the requester's resend for requests) --
+// so "queued" is reported as success, exactly as a refusal reports failure.
 // =============================================================================
 bool platformPublish(void*, const char* group, const char* suffix, uint8_t kind, const uint8_t* payload, uint16_t len,
                      bool retained) {
@@ -332,8 +342,8 @@ bool platformPublish(void*, const char* group, const char* suffix, uint8_t kind,
   if (len > RaceProtocol::kStateMaxBytes) return false;
   if (!PacketCodec::encodeHeader(kind, len, wire, sizeof(wire))) return false;
   memcpy(wire + PacketCodec::kHeaderSize, payload, len);
-  return MqttManager::publishBinary(group, suffix, wire, static_cast<uint16_t>(PacketCodec::kHeaderSize + len),
-                                    retained, 1);
+  return MqttManager::publishBinaryAsync(group, suffix, wire, static_cast<uint16_t>(PacketCodec::kHeaderSize + len),
+                                         retained, 1, nullptr) != 0;
 }
 bool platformGroupReady(void*, const char* group) { return MqttManager::isGroupReady(group); }
 bool platformNvsWrite(void*, const char* key, const void* data, size_t len) {
@@ -432,6 +442,20 @@ void stopRoomPtt() {
   g_roomPttActive = false;
 }
 
+// Local playback session of the Room voice being heard (0: none), and the
+// room it belongs to. Leaving the Room screen and a change of the shown room
+// are the authoritative ends; both cancel (leftovers of that room never
+// play). A Room PTT release sends nothing, so otherwise the engine's short
+// hangover ends the stream locally ("idle").
+uint32_t g_roomPlayback = 0;
+char g_roomPlaybackKey[kIdLen] = {0};
+
+void endRoomPlayback(const char* reason) {
+  if (g_roomPlayback == 0) return;
+  RadioAudio::endPlayback(g_roomPlayback, RadioAudio::PlaybackEnd::kCancel, reason);
+  g_roomPlayback = 0;
+}
+
 void handleRoomAudioScope(const char* group_code, const char* sender, const char* roomKey, uint16_t sequence,
                           const int16_t* samples, size_t sampleCount) {
   (void)group_code;
@@ -440,7 +464,13 @@ void handleRoomAudioScope(const char* group_code, const char* sender, const char
   if (!g_isRoomScreenActive) return;                 // only Room participants currently viewing it
   char key[kIdLen];
   if (!roomVoiceKey(key, sizeof(key)) || strcmp(roomKey, key) != 0) return;  // not this room
-  RadioAudio::playFrame(samples, sampleCount);
+  if (g_roomPlayback != 0 && strcmp(g_roomPlaybackKey, key) != 0) endRoomPlayback("room-switch");
+  if (g_roomPlayback == 0) {
+    g_roomPlayback = RadioAudio::beginPlayback(RadioAudio::PlaybackSource::kRaceRoom, key);
+    strncpy(g_roomPlaybackKey, key, sizeof(g_roomPlaybackKey) - 1);
+    g_roomPlaybackKey[sizeof(g_roomPlaybackKey) - 1] = '\0';
+  }
+  RadioAudio::playFrame(g_roomPlayback, samples, sampleCount);
   Sleep::notifyActivity();
 }
 
@@ -560,6 +590,7 @@ void enterGuessScreen() {
   g_guessResultText = nullptr;
   if (isRoundActive()) syncGuessRound();
   g_isRoomScreenActive = false;
+  endRoomPlayback("room-leave");
   stopRoomPtt();
   RadioTransport::setUiContext(RadioTransport::UiContext::NONE);
   if (Settings::getMuteRadioOutsideRadio()) {
@@ -1025,6 +1056,7 @@ bool handleRoomAction(const InputEvent& e) {
 // Back is navigation only (B3): it never changes room membership.
 void leaveRaceMode() {
   g_isRoomScreenActive = false;
+  endRoomPlayback("room-leave");
   stopRoomPtt();
   RadioTransport::setUiContext(RadioTransport::UiContext::NONE);
   if (Settings::getMuteRadioOutsideRadio()) {

@@ -6,6 +6,7 @@
 #include "core/hooks.h"
 #include "core/pins.h"
 #include "core/settings.h"
+#include "core/sound_i2s.h"
 
 namespace RadioAudio {
 
@@ -202,15 +203,17 @@ void stopCapture() {
   g_captureFn = nullptr;
 }
 
-void playFrame(const int16_t* samples, size_t sampleCount) {
+uint32_t beginPlayback(PlaybackSource source, const char* label) { return SoundI2s::beginVoiceSession(source, label); }
+
+void endPlayback(uint32_t session, PlaybackEnd how, const char* reason) {
+  SoundI2s::endVoiceSession(session, how, reason);
+}
+
+void playFrame(uint32_t session, const int16_t* samples, size_t sampleCount) {
+  // Single-owner audio engine: the frame is queued for sound_i2s.cpp's audio
+  // task, the only writer of I2S_NUM_1 (never blocks; dropped when full).
   size_t n = (sampleCount < kFrameSamples) ? sampleCount : kFrameSamples;
-  float volScale = Settings::getSpeakerVolume() / 100.0f;
-  int16_t scaled[kFrameSamples];
-  for (size_t i = 0; i < n; i++) {
-    scaled[i] = static_cast<int16_t>(static_cast<float>(samples[i]) * volScale);
-  }
-  size_t bytesWritten = 0;
-  i2s_write(I2S_NUM_1, scaled, n * sizeof(int16_t), &bytesWritten, 0);
+  SoundI2s::submitVoiceFrame(session, samples, n, Settings::getSpeakerVolume() / 100.0f);
 }
 
 }  // namespace RadioAudio
